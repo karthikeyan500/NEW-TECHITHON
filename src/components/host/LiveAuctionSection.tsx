@@ -41,6 +41,29 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
   const autoClosedAuctionRef = useRef<string | null>(null);
   const actionLockRef = useRef(false);
 
+  // Track server-to-client clock offset so local clock skew never triggers premature expiration
+  const serverClockAnchorRef = useRef<{ serverTime: number; localTime: number }>({
+    serverTime: Number.isFinite(snapshot.serverTime) && snapshot.serverTime > 0 ? snapshot.serverTime : Date.now(),
+    localTime: Date.now(),
+  });
+
+  useEffect(() => {
+    if (Number.isFinite(snapshot.serverTime) && snapshot.serverTime > 0) {
+      serverClockAnchorRef.current = {
+        serverTime: snapshot.serverTime,
+        localTime: Date.now(),
+      };
+    }
+  }, [snapshot.serverTime]);
+
+  const getEstimatedServerNow = () => {
+    const { serverTime, localTime } = serverClockAnchorRef.current;
+    return serverTime + (Date.now() - localTime);
+  };
+
+  // Track when each auction round was first observed locally to prevent stale 0ms race conditions
+  const observedAuctionStartRef = useRef<{ id: string; observedAt: number } | null>(null);
+
   const activeAuction =
     room.machineState === 'AUCTION_OPEN' &&
     Boolean(room.currentAuctionId) &&
@@ -53,6 +76,19 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
     currentAuction.deadlineTimestamp > currentAuction.startTimestamp
       ? currentAuction
       : null;
+
+  useEffect(() => {
+    if (!activeAuction) {
+      observedAuctionStartRef.current = null;
+      return;
+    }
+    if (observedAuctionStartRef.current?.id !== activeAuction.id) {
+      observedAuctionStartRef.current = {
+        id: activeAuction.id,
+        observedAt: Date.now(),
+      };
+    }
+  }, [activeAuction]);
 
   const activeAnswerSession =
     room.machineState === 'ANSWER_RUNNING' &&
@@ -84,18 +120,30 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
     !room.isPaused &&
     activeAnswerSession !== null &&
     answerRemainingMs === 0 &&
-    Date.now() >= (activeAnswerSession.answerDeadlineTimestamp ?? Infinity);
+    getEstimatedServerNow() >= (activeAnswerSession.answerDeadlineTimestamp ?? Infinity);
 
   // Automatically close the auction atomically in Firestore ONLY when an initialized active
-  // auction has genuinely passed its deadlineTimestamp and countdown has reached zero.
+  // auction has genuinely passed its server-synchronized deadline and countdown has reached zero.
   useEffect(() => {
     if (
       room.machineState !== 'AUCTION_OPEN' ||
       room.isPaused ||
       !activeAuction ||
       auctionRemainingMs > 0 ||
-      Date.now() < activeAuction.deadlineTimestamp ||
       autoClosedAuctionRef.current === activeAuction.id
+    ) {
+      return;
+    }
+
+    // Guard against initial render frame before useServerCountdown ticks or local clock skew
+    const observed = observedAuctionStartRef.current;
+    const elapsedSinceObservedMs = observed && observed.id === activeAuction.id ? Date.now() - observed.observedAt : 0;
+    const configuredDurationMs = Math.max(1000, (room.settings.auctionDurationSec || 30) * 1000);
+    const serverNow = getEstimatedServerNow();
+
+    if (
+      serverNow < activeAuction.deadlineTimestamp ||
+      elapsedSinceObservedMs < Math.min(1000, configuredDurationMs * 0.5)
     ) {
       return;
     }
@@ -105,7 +153,14 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
       autoClosedAuctionRef.current = null;
       setError(err instanceof Error ? err.message : 'Unable to close expired auction.');
     });
-  }, [room.id, room.machineState, room.isPaused, activeAuction, auctionRemainingMs]);
+  }, [
+    room.id,
+    room.machineState,
+    room.isPaused,
+    room.settings.auctionDurationSec,
+    activeAuction,
+    auctionRemainingMs,
+  ]);
 
   const runAction = async (fn: () => Promise<unknown>) => {
     if (actionLockRef.current || busy) return;
