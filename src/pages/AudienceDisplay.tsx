@@ -1,3 +1,5 @@
+
+
 import { Maximize2, Minimize2, MonitorPlay, Trophy, Users, Wifi, WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { LeaderboardTable } from '../components/LeaderboardTable.tsx';
@@ -345,12 +347,12 @@ export function AudienceDisplay() {
                           >
                             {room.machineState === 'AUCTION_OPEN'
                               ? activeAuctionDeadline
-                                ? `${(auctionRemainingMs / 1000).toFixed(1)}s`
-                                : `${(currentItem?.auctionDurationOverride ?? room.settings.auctionDurationSec).toFixed(1)}s`
+                                ? `${Math.ceil(auctionRemainingMs / 1000)}s`
+                                : `${Math.ceil(currentItem?.auctionDurationOverride ?? room.settings.auctionDurationSec)}s`
                               : room.machineState === 'ANSWER_RUNNING'
                                 ? activeAnswerDeadline
-                                  ? `${(answerRemainingMs / 1000).toFixed(1)}s`
-                                  : `${(currentItem?.answerDurationOverride ?? room.settings.answerDurationSec).toFixed(1)}s`
+                                  ? `${Math.ceil(answerRemainingMs / 1000)}s`
+                                  : `${Math.ceil(currentItem?.answerDurationOverride ?? room.settings.answerDurationSec)}s`
                                 : room.isPaused
                                   ? 'PAUSED'
                                   : '—'}

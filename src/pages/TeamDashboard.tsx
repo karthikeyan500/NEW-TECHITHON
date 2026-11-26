@@ -291,11 +291,16 @@ export function TeamDashboard({
   };
 
   const auctionSeconds = activeAuctionDeadline
-    ? (auctionRemainingMs / 1000).toFixed(1)
-    : (currentItem?.auctionDurationOverride ?? room.settings.auctionDurationSec).toFixed(1);
+    ? Math.ceil(auctionRemainingMs / 1000)
+    : Math.ceil(
+        currentItem?.auctionDurationOverride ?? room.settings.auctionDurationSec
+      );
+
   const answerSeconds = activeAnswerDeadline
-    ? (answerRemainingMs / 1000).toFixed(1)
-    : (currentItem?.answerDurationOverride ?? room.settings.answerDurationSec).toFixed(1);
+    ? Math.ceil(answerRemainingMs / 1000)
+    : Math.ceil(
+        currentItem?.answerDurationOverride ?? room.settings.answerDurationSec
+      );
 
   return (
     <main className="mx-auto max-w-5xl px-3 sm:px-6 py-4 sm:py-8 pb-36 lg:pb-10 space-y-5">
@@ -939,3 +944,4 @@ export function TeamDashboard({
     </main>
   );
 }
+                                              

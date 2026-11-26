@@ -1,3 +1,4 @@
+
 import {
   AlertTriangle,
   ArrowRight,
@@ -41,9 +42,12 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
   const autoClosedAuctionRef = useRef<string | null>(null);
   const actionLockRef = useRef(false);
 
-  // Track server-to-client clock offset so local clock skew never triggers premature expiration
+  // Track server-to-client clock offset.
   const serverClockAnchorRef = useRef<{ serverTime: number; localTime: number }>({
-    serverTime: Number.isFinite(snapshot.serverTime) && snapshot.serverTime > 0 ? snapshot.serverTime : Date.now(),
+    serverTime:
+      Number.isFinite(snapshot.serverTime) && snapshot.serverTime > 0
+        ? snapshot.serverTime
+        : Date.now(),
     localTime: Date.now(),
   });
 
@@ -61,7 +65,7 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
     return serverTime + (Date.now() - localTime);
   };
 
-  // Track when each auction round was first observed locally to prevent stale 0ms race conditions
+  // Track when each auction round was first observed locally.
   const observedAuctionStartRef = useRef<{ id: string; observedAt: number } | null>(null);
 
   const activeAuction =
@@ -82,6 +86,7 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
       observedAuctionStartRef.current = null;
       return;
     }
+
     if (observedAuctionStartRef.current?.id !== activeAuction.id) {
       observedAuctionStartRef.current = {
         id: activeAuction.id,
@@ -120,58 +125,105 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
     !room.isPaused &&
     activeAnswerSession !== null &&
     answerRemainingMs === 0 &&
-    getEstimatedServerNow() >= (activeAnswerSession.answerDeadlineTimestamp ?? Infinity);
+    getEstimatedServerNow() >=
+      (activeAnswerSession.answerDeadlineTimestamp ?? Infinity);
 
-  // Automatically close the auction atomically in Firestore ONLY when an initialized active
-  // auction has genuinely passed its server-synchronized deadline and countdown has reached zero.
+  // Automatically close an expired auction.
+  // Retry every 500ms if the Firestore operation fails.
   useEffect(() => {
     if (
       room.machineState !== 'AUCTION_OPEN' ||
       room.isPaused ||
-      !activeAuction ||
-      auctionRemainingMs > 0 ||
-      autoClosedAuctionRef.current === activeAuction.id
+      !activeAuction
     ) {
       return;
     }
 
-    // Guard against initial render frame before useServerCountdown ticks or local clock skew
-    const observed = observedAuctionStartRef.current;
-    const elapsedSinceObservedMs = observed && observed.id === activeAuction.id ? Date.now() - observed.observedAt : 0;
-    const configuredDurationMs = Math.max(1000, (room.settings.auctionDurationSec || 30) * 1000);
-    const serverNow = getEstimatedServerNow();
+    const auctionId = activeAuction.id;
+    const deadline = activeAuction.deadlineTimestamp;
+    let cancelled = false;
 
-    if (
-      serverNow < activeAuction.deadlineTimestamp ||
-      elapsedSinceObservedMs < Math.min(1000, configuredDurationMs * 0.5)
-    ) {
-      return;
-    }
+    const tryAutoClose = async () => {
+      if (
+        cancelled ||
+        autoClosedAuctionRef.current === auctionId
+      ) {
+        return;
+      }
 
-    autoClosedAuctionRef.current = activeAuction.id;
-    closeAuctionTransaction(room.id, activeAuction.id, 'AUTO_EXPIRED').catch((err) => {
-      autoClosedAuctionRef.current = null;
-      setError(err instanceof Error ? err.message : 'Unable to close expired auction.');
-    });
+      const observed = observedAuctionStartRef.current;
+
+      const elapsedSinceObservedMs =
+        observed && observed.id === auctionId
+          ? Date.now() - observed.observedAt
+          : 0;
+
+      const configuredDurationMs = Math.max(
+        1000,
+        (room.settings.auctionDurationSec || 30) * 1000,
+      );
+
+      if (
+        Date.now() < deadline ||
+        elapsedSinceObservedMs <
+          Math.min(1000, configuredDurationMs * 0.5)
+      ) {
+        return;
+      }
+
+      autoClosedAuctionRef.current = auctionId;
+
+      try {
+        await closeAuctionTransaction(
+          room.id,
+          auctionId,
+          'AUTO_EXPIRED',
+        );
+      } catch (err) {
+        if (autoClosedAuctionRef.current === auctionId) {
+          autoClosedAuctionRef.current = null;
+        }
+
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to close expired auction.',
+        );
+      }
+    };
+
+    void tryAutoClose();
+
+    const retryInterval = setInterval(() => {
+      void tryAutoClose();
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(retryInterval);
+    };
   }, [
     room.id,
     room.machineState,
     room.isPaused,
     room.settings.auctionDurationSec,
     activeAuction,
-    auctionRemainingMs,
   ]);
 
   const runAction = async (fn: () => Promise<unknown>) => {
     if (actionLockRef.current || busy) return;
+
     actionLockRef.current = true;
     setError(null);
     setBusy(true);
+
     try {
       await fn();
     } catch (err) {
       setError(
-        err instanceof RoomActionError || err instanceof Error ? err.message : 'Action failed.',
+        err instanceof RoomActionError || err instanceof Error
+          ? err.message
+          : 'Action failed.',
       );
     } finally {
       actionLockRef.current = false;
@@ -182,10 +234,14 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
   const canStartAuction = ['ROOM_WAITING', 'ROOM_READY', 'NEXT_ITEM_PENDING'].includes(
     room.machineState,
   );
+
   const isAuctionOpen = room.machineState === 'AUCTION_OPEN';
-  const isWinnerStage = ['WINNER_SELECTED', 'ANSWER_PENDING', 'ANSWER_RUNNING'].includes(
-    room.machineState,
-  );
+
+  const isWinnerStage = [
+    'WINNER_SELECTED',
+    'ANSWER_PENDING',
+    'ANSWER_RUNNING',
+  ].includes(room.machineState);
 
   const canRefundCancelled =
     Boolean(currentAuction?.bidDeducted) &&
@@ -195,6 +251,7 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
   const currentItemIdx = currentHostItem
     ? snapshot.items.findIndex((i) => i.id === currentHostItem.id)
     : -1;
+
   const displayItemNumber =
     currentItemIdx >= 0
       ? currentItemIdx + 1
@@ -206,9 +263,12 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
 
   const currCoins = winningTeam?.coinBalance ?? 0;
   const currPts = winningTeam?.points ?? 0;
+
   const correctNewCoins = currCoins + room.settings.correctCoinReward;
   const correctNewPts = currPts + room.settings.correctPointReward;
+
   const wrongNewCoins = Math.max(0, currCoins - room.settings.wrongCoinPenalty);
+
   const wrongNewPts = room.settings.allowNegativePoints
     ? currPts - room.settings.wrongPointPenalty
     : Math.max(0, currPts - room.settings.wrongPointPenalty);
@@ -245,7 +305,7 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Control Panel (7 cols) */}
+          {/* Control Panel */}
           <div className="lg:col-span-7 space-y-5">
             {/* Current Item & Photograph Display */}
             <div className="rounded-2xl border border-[#223552] bg-[#111E31] p-6 space-y-5">
@@ -293,7 +353,7 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
                 </div>
               </div>
 
-              {/* Crisp Auction Item Photograph Display */}
+              {/* Auction Item Photograph */}
               {currentHostItem && (
                 <div className="aspect-video max-h-[260px] w-full rounded-xl border border-[#223552] bg-[#08111F] overflow-hidden flex items-center justify-center">
                   {hasItemPhoto ? (
@@ -414,7 +474,7 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
               </div>
             </div>
 
-            {/* Host Answer Evaluation Panel (Feature 5) */}
+            {/* Host Answer Evaluation Panel */}
             {isWinnerStage && currentAnswerSession && (
               <div className="rounded-2xl border border-[#B9F36B]/50 bg-[#172740] p-6 space-y-5">
                 <div className="flex flex-wrap items-start justify-between gap-4">
@@ -475,7 +535,7 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
                   )}
                 </div>
 
-                {/* Winning Team's Current Coin & Points Balances */}
+                {/* Winning Team's Balances */}
                 <div className="grid grid-cols-2 gap-3 rounded-xl border border-[#223552] bg-[#08111F] p-4">
                   <div>
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-[#51D6E8]">
@@ -631,7 +691,7 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
             )}
           </div>
 
-          {/* Live Bid History Feed (5 cols) */}
+          {/* Live Bid History Feed */}
           <div className="lg:col-span-5 rounded-2xl border border-[#223552] bg-[#111E31] p-5 space-y-4">
             <div className="flex items-center justify-between border-b border-[#223552] pb-3">
               <h3 className="font-display text-base font-bold text-[#EEF5FF]">
