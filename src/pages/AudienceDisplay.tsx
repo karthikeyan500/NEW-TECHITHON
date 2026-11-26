@@ -99,19 +99,30 @@ export function AudienceDisplay() {
     }
   };
 
+  const activeAuctionDeadline =
+    snapshot?.room.machineState === 'AUCTION_OPEN' &&
+    snapshot.room.currentAuctionId &&
+    snapshot.currentAuction?.id === snapshot.room.currentAuctionId &&
+    snapshot.currentAuction.auctionStatus === 'OPEN'
+      ? snapshot.currentAuction.deadlineTimestamp
+      : null;
+
   const auctionRemainingMs = useServerCountdown(
-    snapshot?.room.machineState === 'AUCTION_OPEN'
-      ? snapshot.currentAuction?.deadlineTimestamp
-      : null,
+    activeAuctionDeadline,
     snapshot?.serverTime,
     Boolean(snapshot?.room.isPaused),
     snapshot?.room.pausedRemainingMs,
   );
 
+  const activeAnswerDeadline =
+    snapshot?.room.machineState === 'ANSWER_RUNNING' &&
+    snapshot.room.currentAnswerSessionId &&
+    snapshot.currentAnswerSession?.id === snapshot.room.currentAnswerSessionId
+      ? snapshot.currentAnswerSession.answerDeadlineTimestamp
+      : null;
+
   const answerRemainingMs = useServerCountdown(
-    snapshot?.room.machineState === 'ANSWER_RUNNING'
-      ? snapshot.currentAnswerSession?.answerDeadlineTimestamp
-      : null,
+    activeAnswerDeadline,
     snapshot?.serverTime,
     Boolean(snapshot?.room.isPaused),
     snapshot?.room.pausedRemainingMs,
@@ -321,7 +332,9 @@ export function AudienceDisplay() {
                             className={`font-mono tabular-nums text-5xl sm:text-6xl font-extrabold ${
                               room.isPaused
                                 ? 'text-[#F5B731]'
-                                : room.machineState === 'AUCTION_OPEN' && auctionRemainingMs <= 5000
+                                : room.machineState === 'AUCTION_OPEN' &&
+                                    activeAuctionDeadline &&
+                                    auctionRemainingMs <= 5000
                                   ? 'text-[#F05252]'
                                   : room.machineState === 'AUCTION_OPEN'
                                     ? 'text-[#51D6E8]'
@@ -331,9 +344,13 @@ export function AudienceDisplay() {
                             }`}
                           >
                             {room.machineState === 'AUCTION_OPEN'
-                              ? `${(auctionRemainingMs / 1000).toFixed(1)}s`
+                              ? activeAuctionDeadline
+                                ? `${(auctionRemainingMs / 1000).toFixed(1)}s`
+                                : `${(currentItem?.auctionDurationOverride ?? room.settings.auctionDurationSec).toFixed(1)}s`
                               : room.machineState === 'ANSWER_RUNNING'
-                                ? `${(answerRemainingMs / 1000).toFixed(1)}s`
+                                ? activeAnswerDeadline
+                                  ? `${(answerRemainingMs / 1000).toFixed(1)}s`
+                                  : `${(currentItem?.answerDurationOverride ?? room.settings.answerDurationSec).toFixed(1)}s`
                                 : room.isPaused
                                   ? 'PAUSED'
                                   : '—'}

@@ -1,42 +1,78 @@
 import { useEffect, useRef, useState } from 'react';
 
+export function computeCountdownRemainingMs(
+  deadlineTimestamp: number | null | undefined,
+  isPaused: boolean,
+  pausedRemainingMs?: number | null,
+  nowMs: number = Date.now(),
+): number {
+  if (isPaused) {
+    return typeof pausedRemainingMs === 'number' && Number.isFinite(pausedRemainingMs)
+      ? Math.max(0, Math.trunc(pausedRemainingMs))
+      : 0;
+  }
+
+  if (
+    typeof deadlineTimestamp !== 'number' ||
+    !Number.isFinite(deadlineTimestamp) ||
+    deadlineTimestamp <= 0
+  ) {
+    return 0;
+  }
+
+  return Math.max(0, Math.trunc(deadlineTimestamp - nowMs));
+}
+
 export function useServerCountdown(
   deadlineTimestamp: number | null | undefined,
-  serverTime: number | null | undefined,
+  _serverTime: number | null | undefined,
   isPaused: boolean,
   pausedRemainingMs?: number | null,
 ): number {
-  const offsetRef = useRef<number>(0);
-  const [remainingMs, setRemainingMs] = useState<number>(0);
+  const prevKeyRef = useRef<string>('');
+  const currentKey = `${deadlineTimestamp ?? ''}|${isPaused ? 1 : 0}|${pausedRemainingMs ?? ''}`;
+  const [tickNow, setTickNow] = useState<number>(() => Date.now());
+
+  // Sample fresh Date.now() synchronously whenever countdown inputs change so Render #1
+  // never returns a stale 0 or an outdated pre-auction tickNow before useEffect runs.
+  const effectiveNow = prevKeyRef.current !== currentKey ? Date.now() : tickNow;
+  const remainingMs = computeCountdownRemainingMs(
+    deadlineTimestamp,
+    isPaused,
+    pausedRemainingMs,
+    effectiveNow,
+  );
 
   useEffect(() => {
-    if (typeof serverTime === 'number' && serverTime > 0) {
-      offsetRef.current = serverTime - Date.now();
-    }
-  }, [serverTime]);
+    prevKeyRef.current = currentKey;
+    const initialNow = Date.now();
+    setTickNow(initialNow);
 
-  useEffect(() => {
-    if (isPaused) {
-      setRemainingMs(Math.max(0, pausedRemainingMs ?? 0));
+    if (
+      isPaused ||
+      typeof deadlineTimestamp !== 'number' ||
+      !Number.isFinite(deadlineTimestamp) ||
+      deadlineTimestamp <= 0
+    ) {
       return;
     }
-    if (!deadlineTimestamp) {
-      setRemainingMs(0);
+
+    if (initialNow >= deadlineTimestamp) {
       return;
     }
 
-    const compute = () => {
-      const estimatedServerNow = Date.now() + offsetRef.current;
-      return Math.max(0, deadlineTimestamp - estimatedServerNow);
-    };
-
-    setRemainingMs(compute());
     const interval = setInterval(() => {
-      setRemainingMs(compute());
+      const now = Date.now();
+      setTickNow(now);
+      if (now >= deadlineTimestamp) {
+        clearInterval(interval);
+      }
     }, 100);
 
-    return () => clearInterval(interval);
-  }, [deadlineTimestamp, isPaused, pausedRemainingMs]);
+    return () => {
+      clearInterval(interval);
+    };
+  }, [currentKey, deadlineTimestamp, isPaused]);
 
   return remainingMs;
 }

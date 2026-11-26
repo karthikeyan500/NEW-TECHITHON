@@ -9,7 +9,15 @@ import {
   type EconomyTransaction,
   type Team,
 } from '../src/shared/types.ts';
-import { parseCsvLines, sanitizeImageOrEmoji } from '../src/lib/firestoreAuction.ts';
+import {
+  buildPublicSnapshotFromDocs,
+  canAutoCloseAuctionAt,
+  parseCsvLines,
+  resolveAnswerDurationSec,
+  resolveAuctionDurationSec,
+  sanitizeImageOrEmoji,
+} from '../src/lib/firestoreAuction.ts';
+import { computeCountdownRemainingMs } from '../src/lib/useServerCountdown.ts';
 
 const BASE_URL = process.env.TEST_URL || 'http://127.0.0.1:3000';
 
@@ -288,6 +296,111 @@ function testFirestoreRulesEnforceEconomySeparation(): void {
   assert.ok(rulesSrc.includes('data.imageOrEmoji.size() <= 250000'));
 }
 
+function testAuctionTimerAndAutoCloseGuards(): void {
+  const now = 1_700_000_000_000;
+
+  // 1. Duration resolution (seconds, never 0 or NaN)
+  assert.equal(resolveAuctionDurationSec(null, 30), 30);
+  assert.equal(resolveAuctionDurationSec(0, 30), 30);
+  assert.equal(resolveAuctionDurationSec(-10, 30), 30);
+  assert.equal(resolveAuctionDurationSec(Number.NaN, 30), 30);
+  assert.equal(resolveAuctionDurationSec(45, 30), 45);
+  assert.equal(resolveAnswerDurationSec(0, 20), 20);
+  assert.equal(resolveAnswerDurationSec(25, 20), 25);
+
+  // 2. Synchronous countdown calculation (Render #1 never flashes 0 for an active 30s deadline)
+  const deadline30s = now + 30 * 1000;
+  assert.equal(computeCountdownRemainingMs(deadline30s, false, null, now), 30_000);
+  assert.equal(computeCountdownRemainingMs(deadline30s, false, null, now + 12_500), 17_500);
+  assert.equal(computeCountdownRemainingMs(deadline30s, false, null, deadline30s + 100), 0);
+  assert.equal(computeCountdownRemainingMs(deadline30s, true, 14_200, now + 50_000), 14_200);
+  assert.equal(computeCountdownRemainingMs(null, false, null, now), 0);
+
+  // 3. Split-listener snapshot safety: never bind currentAuction to stale closed auction
+  const splitSnap = buildPublicSnapshotFromDocs(
+    {
+      id: 'room_1',
+      roomCode: 'ABC123',
+      roomName: 'Timer Test Room',
+      hasPin: false,
+      hostId: 'host_1',
+      hostName: 'Host',
+      machineState: 'AUCTION_OPEN',
+      isPaused: false,
+      isActive: true,
+      settings: DEFAULT_ROOM_SETTINGS,
+      currentItemIndex: 0,
+      currentAuctionId: 'auc_new',
+      currentAnswerSessionId: null,
+      teamCount: 1,
+      itemCount: 1,
+      unusedItemCount: 1,
+      createdAt: now - 60_000,
+    },
+    [],
+    [
+      {
+        id: 'item_1',
+        sortOrder: 0,
+        itemName: 'GPU Rig',
+        category: 'Hardware',
+        imageOrEmoji: '💻',
+        difficulty: '',
+        startingBid: 10,
+        auctionDurationOverride: null,
+        answerDurationOverride: null,
+        status: 'PENDING',
+      },
+    ],
+    [
+      {
+        id: 'auc_old',
+        roomId: 'room_1',
+        itemId: 'item_1',
+        startingBid: 10,
+        auctionStatus: 'CLOSED',
+        startTimestamp: now - 40_000,
+        deadlineTimestamp: now - 10_000,
+        closedTimestamp: now - 10_000,
+        highestBid: 10,
+        highestBidderTeamId: null,
+        highestBidderTeamName: null,
+        sequenceCounter: 0,
+        bidDeducted: false,
+        deductedAmount: 0,
+        bidRefunded: false,
+      },
+    ],
+    [],
+    [],
+  );
+  assert.equal(
+    splitSnap.currentAuction,
+    null,
+    'Split snapshot before auc_new arrives must not bind currentAuction to stale auc_old',
+  );
+
+  // 4. Auto-close guard clauses
+  const activeRoom = {
+    machineState: 'AUCTION_OPEN' as const,
+    isPaused: false,
+    currentAuctionId: 'auc_new',
+  };
+  const validAuction = {
+    id: 'auc_new',
+    auctionStatus: 'OPEN' as const,
+    startTimestamp: now,
+    deadlineTimestamp: deadline30s,
+  };
+
+  assert.equal(canAutoCloseAuctionAt(activeRoom, validAuction, now), false);
+  assert.equal(canAutoCloseAuctionAt(activeRoom, validAuction, now + 29_000), false);
+  assert.equal(canAutoCloseAuctionAt({ ...activeRoom, isPaused: true }, validAuction, deadline30s + 1000), false);
+  assert.equal(canAutoCloseAuctionAt({ ...activeRoom, currentAuctionId: 'auc_other' }, validAuction, deadline30s + 1000), false);
+  assert.equal(canAutoCloseAuctionAt(activeRoom, { ...validAuction, startTimestamp: 0 }, deadline30s + 1000), false);
+  assert.equal(canAutoCloseAuctionAt(activeRoom, validAuction, deadline30s), true);
+}
+
 async function runAll(): Promise<void> {
   await testLiveServerEndpoints();
   testDefaultEconomySettings();
@@ -295,7 +408,8 @@ async function runAll(): Promise<void> {
   testSeparateCoinAndPointEconomyStats();
   testImageUploadValidationAndForms();
   testFirestoreRulesEnforceEconomySeparation();
-  console.log('ALL FUNCTIONAL VERIFICATION CHECKS PASSED (6/6 suites).');
+  testAuctionTimerAndAutoCloseGuards();
+  console.log('ALL FUNCTIONAL VERIFICATION CHECKS PASSED (7/7 suites).');
   process.exit(0);
 }
 

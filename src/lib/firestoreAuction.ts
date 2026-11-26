@@ -181,24 +181,66 @@ function classifyError(err: unknown, fallbackMessage: string): RoomActionError {
   return new RoomActionError('VALIDATION', msg || fallbackMessage);
 }
 
+function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(num)));
+}
+
+export function resolveAuctionDurationSec(
+  overrideSec: number | null | undefined,
+  roomDefaultSec: number | null | undefined,
+): number {
+  const fallback = clampInt(roomDefaultSec, 5, 600, DEFAULT_ROOM_SETTINGS.auctionDurationSec);
+  if (overrideSec === null || overrideSec === undefined) return fallback;
+  const parsed = Number(overrideSec);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.min(600, Math.max(5, Math.trunc(parsed)));
+}
+
+export function resolveAnswerDurationSec(
+  overrideSec: number | null | undefined,
+  roomDefaultSec: number | null | undefined,
+): number {
+  const fallback = clampInt(roomDefaultSec, 5, 300, DEFAULT_ROOM_SETTINGS.answerDurationSec);
+  if (overrideSec === null || overrideSec === undefined) return fallback;
+  const parsed = Number(overrideSec);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.min(300, Math.max(5, Math.trunc(parsed)));
+}
+
+function sanitizeNullableDurationOverride(
+  raw: number | null | undefined,
+  min: number,
+  max: number,
+): number | null {
+  if (raw === null || raw === undefined) return null;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.min(max, Math.max(min, Math.trunc(parsed)));
+}
+
 function normalizeSettings(raw: Partial<RoomSettings> | undefined): RoomSettings {
   return {
-    maxTeams: Math.min(200, Math.max(2, Math.trunc(Number(raw?.maxTeams ?? DEFAULT_ROOM_SETTINGS.maxTeams)))),
-    startingCoins: Math.min(
+    maxTeams: clampInt(raw?.maxTeams, 2, 200, DEFAULT_ROOM_SETTINGS.maxTeams),
+    startingCoins: clampInt(raw?.startingCoins, 0, 1_000_000, DEFAULT_ROOM_SETTINGS.startingCoins),
+    startingPoints: clampInt(
+      raw?.startingPoints,
+      -100_000,
       1_000_000,
-      Math.max(0, Math.trunc(Number(raw?.startingCoins ?? DEFAULT_ROOM_SETTINGS.startingCoins))),
+      DEFAULT_ROOM_SETTINGS.startingPoints,
     ),
-    startingPoints: Math.min(
-      1_000_000,
-      Math.max(-100_000, Math.trunc(Number(raw?.startingPoints ?? DEFAULT_ROOM_SETTINGS.startingPoints))),
-    ),
-    auctionDurationSec: Math.min(
+    auctionDurationSec: clampInt(
+      raw?.auctionDurationSec,
+      5,
       600,
-      Math.max(5, Math.trunc(Number(raw?.auctionDurationSec ?? DEFAULT_ROOM_SETTINGS.auctionDurationSec))),
+      DEFAULT_ROOM_SETTINGS.auctionDurationSec,
     ),
-    answerDurationSec: Math.min(
+    answerDurationSec: clampInt(
+      raw?.answerDurationSec,
+      5,
       300,
-      Math.max(5, Math.trunc(Number(raw?.answerDurationSec ?? DEFAULT_ROOM_SETTINGS.answerDurationSec))),
+      DEFAULT_ROOM_SETTINGS.answerDurationSec,
     ),
     correctCoinReward: Math.min(
       100_000,
@@ -1096,7 +1138,7 @@ async function fetchTeamSnapshotOnce(
   );
 }
 
-function buildPublicSnapshotFromDocs(
+export function buildPublicSnapshotFromDocs(
   roomData: Record<string, unknown>,
   teams: Team[],
   publicItems: PublicAuctionItem[],
@@ -1120,13 +1162,15 @@ function buildPublicSnapshotFromDocs(
     sortedItems.find((i) => i.status === 'PENDING') ??
     null;
 
-  const currentAuction =
-    activeAuction ??
-    (currentItem
+  // Never fall back to a stale closed auction when room.currentAuctionId is already set
+  // (e.g. during split-listener updates right after startAuction).
+  const currentAuction = room.currentAuctionId
+    ? activeAuction
+    : currentItem
       ? auctions
           .filter((a) => a.itemId === currentItem.id)
           .sort((a, b) => b.startTimestamp - a.startTimestamp)[0] ?? null
-      : null);
+      : null;
 
   const currentAnswerSession = room.currentAnswerSessionId
     ? answerSessions.find((s) => s.id === room.currentAnswerSessionId) ?? null
@@ -1740,6 +1784,9 @@ export async function addCustomItem(
   const itemId = newId('item');
   const batch = writeBatch(db);
 
+  const safeAuctionOverride = sanitizeNullableDurationOverride(payload.auctionDurationOverride, 5, 600);
+  const safeAnswerOverride = sanitizeNullableDurationOverride(payload.answerDurationOverride, 5, 300);
+
   batch.set(doc(db, 'rooms', roomId, 'items', itemId), {
     id: itemId,
     roomId,
@@ -1749,12 +1796,8 @@ export async function addCustomItem(
     imageOrEmoji: safeImageOrEmoji,
     difficulty: payload.difficulty || '',
     startingBid: Math.max(1, Math.trunc(Number(payload.startingBid || 10))),
-    auctionDurationOverride: payload.auctionDurationOverride
-      ? Math.min(600, Math.max(5, Math.trunc(payload.auctionDurationOverride)))
-      : null,
-    answerDurationOverride: payload.answerDurationOverride
-      ? Math.min(300, Math.max(5, Math.trunc(payload.answerDurationOverride)))
-      : null,
+    auctionDurationOverride: safeAuctionOverride,
+    answerDurationOverride: safeAnswerOverride,
     status: 'PENDING',
     createdAt: serverTimestamp(),
   });
@@ -1788,8 +1831,8 @@ export async function addCustomItem(
       imageOrEmoji: safeImageOrEmoji,
       difficulty: payload.difficulty || '',
       startingBid: Math.max(1, Math.trunc(Number(payload.startingBid || 10))),
-      auctionDurationOverride: payload.auctionDurationOverride ?? null,
-      answerDurationOverride: payload.answerDurationOverride ?? null,
+      auctionDurationOverride: safeAuctionOverride,
+      answerDurationOverride: safeAnswerOverride,
       createdAt: serverTimestamp(),
     });
   }
@@ -2321,9 +2364,11 @@ export async function startAuction(roomId: string, item: AuctionItem): Promise<v
   try {
     await runTransaction(db, async (tx) => {
       const roomRef = doc(db, 'rooms', roomId);
-      const roomSnap = await tx.get(roomRef);
+      const itemRef = doc(db, 'rooms', roomId, 'items', item.id);
+      const [roomSnap, itemSnap] = await Promise.all([tx.get(roomRef), tx.get(itemRef)]);
       if (!roomSnap.exists()) throw new RoomActionError('NOT_FOUND', 'Room not found.');
       const room = mapRoomDoc(roomSnap.data());
+      const liveItem = itemSnap.exists() ? mapPublicItemDoc(itemSnap.data()) : item;
 
       if (!['ROOM_WAITING', 'ROOM_READY', 'NEXT_ITEM_PENDING'].includes(room.machineState)) {
         throw new RoomActionError(
@@ -2332,15 +2377,18 @@ export async function startAuction(roomId: string, item: AuctionItem): Promise<v
         );
       }
 
-      const durationSec = item.auctionDurationOverride ?? room.settings.auctionDurationSec;
+      const durationSec = resolveAuctionDurationSec(
+        liveItem.auctionDurationOverride,
+        room.settings.auctionDurationSec,
+      );
       const now = Date.now();
       const deadlineMs = now + durationSec * 1000;
-      const startingBid = Math.max(item.startingBid, room.settings.minStartingBid);
+      const startingBid = Math.max(liveItem.startingBid, room.settings.minStartingBid);
 
       tx.set(doc(db, 'rooms', roomId, 'auctions', auctionId), {
         id: auctionId,
         roomId,
-        itemId: item.id,
+        itemId: liveItem.id,
         startingBid,
         auctionStatus: 'OPEN',
         startTimestamp: now,
@@ -2365,7 +2413,7 @@ export async function startAuction(roomId: string, item: AuctionItem): Promise<v
         isActive: true,
         currentAuctionId: auctionId,
         currentAnswerSessionId: null,
-        lastAnnouncement: `Auction LIVE for "${item.itemName}"! Starting bid: ${startingBid} coins.`,
+        lastAnnouncement: `Auction LIVE for "${liveItem.itemName}"! Starting bid: ${startingBid} coins.`,
         updatedAt: serverTimestamp(),
       });
 
@@ -2381,7 +2429,32 @@ export async function startAuction(roomId: string, item: AuctionItem): Promise<v
   }
 }
 
-export async function closeAuctionTransaction(roomId: string, auctionId: string): Promise<void> {
+export type CloseAuctionMode = 'MANUAL' | 'AUTO_EXPIRED';
+
+export function canAutoCloseAuctionAt(
+  room: Pick<RoomSummary, 'machineState' | 'isPaused' | 'currentAuctionId'>,
+  auction: Pick<AuctionState, 'id' | 'auctionStatus' | 'startTimestamp' | 'deadlineTimestamp'>,
+  nowMs: number = Date.now(),
+): boolean {
+  if (room.machineState !== 'AUCTION_OPEN' || room.isPaused) return false;
+  if (room.currentAuctionId !== auction.id) return false;
+  if (auction.auctionStatus !== 'OPEN') return false;
+  if (
+    !Number.isFinite(auction.startTimestamp) ||
+    !Number.isFinite(auction.deadlineTimestamp) ||
+    auction.startTimestamp <= 0 ||
+    auction.deadlineTimestamp <= auction.startTimestamp
+  ) {
+    return false;
+  }
+  return nowMs >= auction.deadlineTimestamp - 250;
+}
+
+export async function closeAuctionTransaction(
+  roomId: string,
+  auctionId: string,
+  mode: CloseAuctionMode = 'MANUAL',
+): Promise<void> {
   const host = requireHostAuth();
   const sessionId = newId('ans');
   const txId = newId('tx');
@@ -2396,13 +2469,21 @@ export async function closeAuctionTransaction(roomId: string, auctionId: string)
 
       const room = mapRoomDoc(roomSnap.data());
       const auction = mapAuctionDoc(auctionSnap.data());
-      if (auction.auctionStatus !== 'OPEN' || room.machineState !== 'AUCTION_OPEN') {
+      if (
+        auction.auctionStatus !== 'OPEN' ||
+        room.machineState !== 'AUCTION_OPEN' ||
+        room.currentAuctionId !== auctionId
+      ) {
         return; // Idempotent guard
+      }
+
+      const now = Date.now();
+      if (mode === 'AUTO_EXPIRED' && !canAutoCloseAuctionAt(room, auction, now)) {
+        return; // Guard against premature auto-close before deadlineTimestamp
       }
 
       const itemSnap = await tx.get(doc(db, 'rooms', roomId, 'items', auction.itemId));
       const itemName = itemSnap.exists() ? String(itemSnap.data().itemName) : 'Auction Item';
-      const now = Date.now();
 
       if (auction.highestBidderTeamId && auction.highestBidderTeamName) {
         const winningTeamId = auction.highestBidderTeamId;
@@ -2636,7 +2717,10 @@ export async function startAnswerTimer(
         throw new RoomActionError('VALIDATION', 'Answer timer can only start after winner selection.');
       }
 
-      const sec = answerDurationOverride ?? room.settings.answerDurationSec;
+      const sec = resolveAnswerDurationSec(
+        answerDurationOverride,
+        room.settings.answerDurationSec,
+      );
       const now = Date.now();
       const deadline = now + sec * 1000;
 

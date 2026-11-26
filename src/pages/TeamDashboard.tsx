@@ -141,19 +141,30 @@ export function TeamDashboard({
     prevPointsRef.current = snapshot.selfTeam.points;
   }, [snapshot]);
 
+  const activeAuctionDeadline =
+    snapshot?.room.machineState === 'AUCTION_OPEN' &&
+    snapshot.room.currentAuctionId &&
+    snapshot.currentAuction?.id === snapshot.room.currentAuctionId &&
+    snapshot.currentAuction.auctionStatus === 'OPEN'
+      ? snapshot.currentAuction.deadlineTimestamp
+      : null;
+
   const auctionRemainingMs = useServerCountdown(
-    snapshot?.room.machineState === 'AUCTION_OPEN'
-      ? snapshot.currentAuction?.deadlineTimestamp
-      : null,
+    activeAuctionDeadline,
     snapshot?.serverTime,
     Boolean(snapshot?.room.isPaused),
     snapshot?.room.pausedRemainingMs,
   );
 
+  const activeAnswerDeadline =
+    snapshot?.room.machineState === 'ANSWER_RUNNING' &&
+    snapshot.room.currentAnswerSessionId &&
+    snapshot.currentAnswerSession?.id === snapshot.room.currentAnswerSessionId
+      ? snapshot.currentAnswerSession.answerDeadlineTimestamp
+      : null;
+
   const answerRemainingMs = useServerCountdown(
-    snapshot?.room.machineState === 'ANSWER_RUNNING'
-      ? snapshot.currentAnswerSession?.answerDeadlineTimestamp
-      : null,
+    activeAnswerDeadline,
     snapshot?.serverTime,
     Boolean(snapshot?.room.isPaused),
     snapshot?.room.pausedRemainingMs,
@@ -279,8 +290,12 @@ export function TeamDashboard({
     onLeftRoom();
   };
 
-  const auctionSeconds = (auctionRemainingMs / 1000).toFixed(1);
-  const answerSeconds = (answerRemainingMs / 1000).toFixed(1);
+  const auctionSeconds = activeAuctionDeadline
+    ? (auctionRemainingMs / 1000).toFixed(1)
+    : (currentItem?.auctionDurationOverride ?? room.settings.auctionDurationSec).toFixed(1);
+  const answerSeconds = activeAnswerDeadline
+    ? (answerRemainingMs / 1000).toFixed(1)
+    : (currentItem?.answerDurationOverride ?? room.settings.answerDurationSec).toFixed(1);
 
   return (
     <main className="mx-auto max-w-5xl px-3 sm:px-6 py-4 sm:py-8 pb-36 lg:pb-10 space-y-5">
@@ -522,7 +537,9 @@ export function TeamDashboard({
                         className={`font-mono tabular-nums text-3xl sm:text-4xl font-extrabold ${
                           room.isPaused
                             ? 'text-[#F5B731]'
-                            : room.machineState === 'AUCTION_OPEN' && auctionRemainingMs <= 5000
+                            : room.machineState === 'AUCTION_OPEN' &&
+                                activeAuctionDeadline &&
+                                auctionRemainingMs <= 5000
                               ? 'text-[#F05252]'
                               : room.machineState === 'AUCTION_OPEN'
                                 ? 'text-[#51D6E8]'

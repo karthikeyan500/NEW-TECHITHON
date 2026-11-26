@@ -41,42 +41,71 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
   const autoClosedAuctionRef = useRef<string | null>(null);
   const actionLockRef = useRef(false);
 
+  const activeAuction =
+    room.machineState === 'AUCTION_OPEN' &&
+    Boolean(room.currentAuctionId) &&
+    currentAuction &&
+    currentAuction.id === room.currentAuctionId &&
+    currentAuction.auctionStatus === 'OPEN' &&
+    Number.isFinite(currentAuction.startTimestamp) &&
+    Number.isFinite(currentAuction.deadlineTimestamp) &&
+    currentAuction.startTimestamp > 0 &&
+    currentAuction.deadlineTimestamp > currentAuction.startTimestamp
+      ? currentAuction
+      : null;
+
+  const activeAnswerSession =
+    room.machineState === 'ANSWER_RUNNING' &&
+    Boolean(room.currentAnswerSessionId) &&
+    currentAnswerSession &&
+    currentAnswerSession.id === room.currentAnswerSessionId &&
+    typeof currentAnswerSession.answerDeadlineTimestamp === 'number' &&
+    Number.isFinite(currentAnswerSession.answerDeadlineTimestamp) &&
+    currentAnswerSession.answerDeadlineTimestamp > 0
+      ? currentAnswerSession
+      : null;
+
   const auctionRemainingMs = useServerCountdown(
-    room.machineState === 'AUCTION_OPEN' ? currentAuction?.deadlineTimestamp : null,
+    activeAuction ? activeAuction.deadlineTimestamp : null,
     snapshot.serverTime,
     room.isPaused,
     room.pausedRemainingMs,
   );
 
   const answerRemainingMs = useServerCountdown(
-    room.machineState === 'ANSWER_RUNNING'
-      ? currentAnswerSession?.answerDeadlineTimestamp
-      : null,
+    activeAnswerSession ? activeAnswerSession.answerDeadlineTimestamp : null,
     snapshot.serverTime,
     room.isPaused,
     room.pausedRemainingMs,
   );
 
   const answerTimerExpired =
-    room.machineState === 'ANSWER_RUNNING' && !room.isPaused && answerRemainingMs === 0;
+    room.machineState === 'ANSWER_RUNNING' &&
+    !room.isPaused &&
+    activeAnswerSession !== null &&
+    answerRemainingMs === 0 &&
+    Date.now() >= (activeAnswerSession.answerDeadlineTimestamp ?? Infinity);
 
-  // Automatically close the auction atomically in Firestore when timer hits 0.0s
+  // Automatically close the auction atomically in Firestore ONLY when an initialized active
+  // auction has genuinely passed its deadlineTimestamp and countdown has reached zero.
   useEffect(() => {
     if (
-      room.machineState === 'AUCTION_OPEN' &&
-      !room.isPaused &&
-      currentAuction &&
-      currentAuction.auctionStatus === 'OPEN' &&
-      auctionRemainingMs === 0 &&
-      autoClosedAuctionRef.current !== currentAuction.id
+      room.machineState !== 'AUCTION_OPEN' ||
+      room.isPaused ||
+      !activeAuction ||
+      auctionRemainingMs > 0 ||
+      Date.now() < activeAuction.deadlineTimestamp ||
+      autoClosedAuctionRef.current === activeAuction.id
     ) {
-      autoClosedAuctionRef.current = currentAuction.id;
-      closeAuctionTransaction(room.id, currentAuction.id).catch((err) => {
-        autoClosedAuctionRef.current = null;
-        setError(err instanceof Error ? err.message : 'Unable to close expired auction.');
-      });
+      return;
     }
-  }, [room.id, room.machineState, room.isPaused, currentAuction, auctionRemainingMs]);
+
+    autoClosedAuctionRef.current = activeAuction.id;
+    closeAuctionTransaction(room.id, activeAuction.id, 'AUTO_EXPIRED').catch((err) => {
+      autoClosedAuctionRef.current = null;
+      setError(err instanceof Error ? err.message : 'Unable to close expired auction.');
+    });
+  }, [room.id, room.machineState, room.isPaused, activeAuction, auctionRemainingMs]);
 
   const runAction = async (fn: () => Promise<unknown>) => {
     if (actionLockRef.current || busy) return;
@@ -197,7 +226,9 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
                     }`}
                   >
                     {isAuctionOpen
-                      ? `${(auctionRemainingMs / 1000).toFixed(1)}s`
+                      ? activeAuction
+                        ? `${(auctionRemainingMs / 1000).toFixed(1)}s`
+                        : `${room.settings.auctionDurationSec.toFixed(1)}s`
                       : room.machineState === 'ANSWER_RUNNING'
                         ? `${(answerRemainingMs / 1000).toFixed(1)}s`
                         : room.isPaused
@@ -286,12 +317,12 @@ export function LiveAuctionSection({ snapshot, onShowResults }: LiveAuctionSecti
                   </button>
                 )}
 
-                {isAuctionOpen && currentAuction && (
+                {isAuctionOpen && activeAuction && (
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() =>
-                      runAction(() => closeAuctionTransaction(room.id, currentAuction.id))
+                      runAction(() => closeAuctionTransaction(room.id, activeAuction.id, 'MANUAL'))
                     }
                     className="min-h-[46px] inline-flex items-center gap-2 rounded-xl border border-[#F05252]/50 bg-[#F05252]/10 px-4 text-sm font-semibold text-[#F05252] hover:bg-[#F05252]/20"
                   >
